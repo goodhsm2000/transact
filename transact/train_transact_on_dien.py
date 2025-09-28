@@ -67,8 +67,11 @@ def _call_dtype_safe(self,
     request_time_exp = tf.broadcast_to(request_time_exp, tf.shape(action_time_seq))
 
     rand_time_window_ms = tf.random.uniform(
-        shape=(), minval=0, maxval=self.transact_config.time_window_ms, dtype=tf.int32
+        shape=(), minval=0,
+        maxval=tf.cast(self.transact_config.time_window_ms, tf.int64),
+        dtype=tf.int64
     )
+
     short_time_window_idx_trn = tf.math.less(
         request_time_exp - action_time_seq, rand_time_window_ms
     )
@@ -118,7 +121,7 @@ TensorflowTransAct.call = _call_dtype_safe
 # ──────────────────────────────────────────────────────────────────────────────
 # 기본 하이퍼파라미터
 # ──────────────────────────────────────────────────────────────────────────────
-DATA_DIR = "/home/hsm/dien/script"   # ← dien 데이터 압축을 푼 경로
+DATA_DIR = "/home/hsm/dien_tf2/script"   # ← dien 데이터 압축을 푼 경로
 SEQ_LEN = 50
 BATCH_SIZE = 256
 EPOCHS = 1
@@ -252,8 +255,8 @@ def make_tf_dataset(split_path: str,
             yield {
                 "item_seq_ids": np.array(hist_ids, dtype=np.int32),
                 "action_type_seq": np.array(act_seq, dtype=np.int32),
-                "action_time_seq": np.array(ts_seq_ms, dtype=np.int32),
-                "request_time": np.int32(req_ms),
+                "action_time_seq": np.array(ts_seq_ms, dtype=np.int64),
+                "request_time": np.int64(req_ms),
                 "target_item_id": np.int32(s["target_item_id"]),
                 "label": np.float32(s["label"]),
             }
@@ -261,9 +264,9 @@ def make_tf_dataset(split_path: str,
     output_sig = {
         "item_seq_ids": tf.TensorSpec(shape=(seq_len,), dtype=tf.int32),
         "action_type_seq": tf.TensorSpec(shape=(seq_len,), dtype=tf.int32),
-        "action_time_seq": tf.TensorSpec(shape=(seq_len,), dtype=tf.int32),
-        "request_time": tf.TensorSpec(shape=(), dtype=tf.int32),
-        "target_item_id": tf.TensorSpec(shape=(), dtype=tf.int32),
+        "action_time_seq": tf.TensorSpec(shape=(seq_len,), dtype=tf.int64),
+        "request_time": tf.TensorSpec(shape=(), dtype=tf.int64),
+        "target_item_id": tf.TensorSpec(shape=(), dtype=tf.int64),
         "label": tf.TensorSpec(shape=(), dtype=tf.float32),
     }
 
@@ -460,13 +463,17 @@ def main():
 
     with strategy.scope():
         model = TransActRankingModel(cfg, num_items_vocab=num_items_vocab, force_fp32_logits=True)
-        loss_fn = tf.keras.losses.BinaryCrossentropy(from_logits=True)
-        metrics = [
-            tf.keras.metrics.AUC(curve="ROC", name="AUC"),  # AUC는 logit 사용 가능
-            ProbAccuracy(name="Acc"),                       # 확률 기반 Accuracy
-        ]
+        class AUCProb(tf.keras.metrics.AUC):
+            def update_state(self, y_true, y_pred, sample_weight=None):
+                return super().update_state(y_true, tf.math.sigmoid(y_pred), sample_weight)
+
+        class ProbAccuracy(tf.keras.metrics.BinaryAccuracy):
+            def update_state(self, y_true, y_pred, sample_weight=None):
+                return super().update_state(y_true, tf.math.sigmoid(y_pred), sample_weight)
         opt = tf.keras.optimizers.Adam(learning_rate=LR, clipnorm=1.0)  # LR↓ + clipnorm
-        model.compile(optimizer=opt, loss=loss_fn, metrics=metrics)
+        loss_fn = tf.keras.losses.BinaryCrossentropy(from_logits=True)
+        model.compile(optimizer=opt, loss=loss_fn, metrics=[AUCProb(name="AUC"), ProbAccuracy(name="Acc")])
+
 
     from tensorflow.keras.callbacks import ModelCheckpoint, EarlyStopping, ReduceLROnPlateau, CSVLogger, TensorBoard
     callbacks = [
